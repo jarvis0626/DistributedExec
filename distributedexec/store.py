@@ -240,7 +240,8 @@ class Store:
         code = secrets.token_hex(5).upper()
         with self.tx() as conn:
             run(conn, 'INSERT OR REPLACE INTO pairing VALUES (1,:h,:t)', h=digest(code), t=self.clock() + 600)
-        return {'code': code, 'expires': self.clock() + 600}
+        # The launcher and the joining PC compare this with their own clocks, so give wall time, not the steady clock.
+        return {'code': code, 'expires': time.time() + 600}
 
     def pair(self, req, address):
         now = self.clock()

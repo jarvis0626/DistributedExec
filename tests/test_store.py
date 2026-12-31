@@ -1,7 +1,9 @@
 import concurrent.futures
+import time
 import pytest
 from pydantic import ValidationError
 from distributedexec.models import RunRequest, PairRequest, Heartbeat, Completion, LogRequest
+from distributedexec.network import decode_invitation, encode_invitation
 from distributedexec.store import Store, Conflict, LEASE_SECONDS, run
 
 
@@ -184,3 +186,12 @@ def test_restart_and_bounded_retries(store):
         assert len(reopened.job(job)['attempts']) == 3
     finally:
         reopened.engine.dispose()
+
+
+@pytest.mark.parametrize('drift', [-3600, -0.02, 0.02, 3600])
+def test_invitation_works_when_the_steady_clock_and_the_wall_clock_differ(tmp_path, drift):
+    store = Store(tmp_path, clock=lambda: time.time() + drift)
+    pairing = store.rotate_pairing()
+    store.engine.dispose()
+    invitation = decode_invitation(encode_invitation('http://127.0.0.1:8000', pairing['code'], pairing['expires']))
+    assert invitation['code'] == pairing['code']
