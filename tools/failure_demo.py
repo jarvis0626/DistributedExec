@@ -1,4 +1,4 @@
-"""Real two-worker, mid-chunk kill, lease expiry and ordered recovery demonstration."""
+"""Real two-worker, mid-chunk kill, backup copy and ordered recovery demonstration."""
 import argparse
 import json
 import os
@@ -87,18 +87,19 @@ def main():
         wait_for(lambda: get('/api/jobs/' + job)['attempts'], 20)
         # Prove logs arrive before completion and the heartbeat runs independently.
         wait_for(lambda: get(f'/api/jobs/{job}/logs'), 15)
+        killed = time.monotonic()
         first.kill()
         first.wait(timeout=5)
         start_worker(2)
-        print('Killed worker 1 mid-chunk. Waiting for server-side lease expiry and bounded reassignment...', flush=True)
+        print('Killed worker 1 mid-chunk. Waiting for another worker to cover the silent one...', flush=True)
         detail = wait_for(lambda: (info if (info := get('/api/jobs/' + job))['status'] in ('succeeded', 'failed') else None), 100)
         result = get(f'/api/jobs/{job}/result')
         assert detail['status'] == 'succeeded', detail
         assert result == [2, 4, 6, 8], result
-        assert any(attempt['state'] == 'expired' for attempt in detail['attempts'])
+        assert any(attempt['state'] in ('superseded', 'expired') for attempt in detail['attempts'])
         assert len([attempt for attempt in detail['attempts'] if attempt['state'] == 'succeeded']) == 2
         (directory / 'report.json').write_text(json.dumps({'job': detail, 'result': result, 'two_local_workers_add_capacity': False}, indent=2), encoding='utf-8')
-        print(f'PASS: ordered output {result}, two accepted chunks, preserved expired attempt. Report: {directory / "report.json"}', flush=True)
+        print(f'PASS: ordered output {result}, two accepted chunks, lost attempt kept in history, finished {time.monotonic() - killed:.0f}s after the kill. Report: {directory / "report.json"}', flush=True)
     finally:
         for _, service in workers:
             write_json(service / 'command.json', {'command': 'stop'})

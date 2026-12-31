@@ -153,7 +153,8 @@ def main(argv=None):
         hosts = ['127.0.0.1', 'localhost', args.bind, *args.address]
         server = None
         app = create_app(workspace, token, hosts, shutdown=lambda: setattr(server, 'should_exit', True))
-        config = uvicorn.Config(app, log_config=None, access_log=False, host=args.bind, port=actual_port)
+        config = uvicorn.Config(app, log_config=None, access_log=False, host=args.bind, port=actual_port,
+            timeout_keep_alive=30, timeout_graceful_shutdown=3)
         server = uvicorn.Server(config)
         alive = owner_check(args.owner_pid)
         def monitor():

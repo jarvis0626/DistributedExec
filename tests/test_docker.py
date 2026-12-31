@@ -34,6 +34,7 @@ def test_success_logs_and_cleanup(executor):
     assert any(name == 'stdout' and 'hello' in text for name, text in logs)
     assert any(name == 'stderr' and 'error stream' in text for name, text in logs)
     assert persisted == [result]
+    executor.close()  # the container is kept for the job's next chunk until then
     assert list(executor.root.iterdir()) == []
 
 
@@ -128,6 +129,73 @@ def test_hash_mismatch_rejects_and_cleans(executor):
     with pytest.raises(RuntimeError, match='hash mismatch'):
         executor.execute(job, threading.Event())
     assert list(executor.root.iterdir()) == []
+
+
+def same_job(code, *datasets, **settings):
+    return [task(code, data, job_id='job-1', **settings) for data in datasets]
+
+
+def test_container_is_reused_within_a_job_and_never_across_jobs(executor):
+    first, second = same_job('def task(data): return data', [1], [2])
+    other = task('def task(data): return data', [3], job_id='job-2')
+    results = [executor.execute(value, threading.Event()) for value in (first, second, other)]
+    assert [r['status'] for r in results] == ['succeeded'] * 3, results
+    assert [r['result'] for r in results] == [[1], [2], [3]]
+    assert [r['warm'] for r in results] == [False, True, False]
+    assert results[1]['duration'] < results[0]['duration']
+    print(f"\nTIMING first chunk {results[0]['duration']:.3f}s, reused container {results[1]['duration']:.3f}s")
+
+
+def test_chunks_sharing_a_container_cannot_see_each_other(executor):
+    code = """
+import os, subprocess, sys
+seen = []
+def task(data):
+    seen.append(data[0])
+    files = os.listdir('/tmp')
+    processes = [p for p in os.listdir('/proc') if p.isdigit()]
+    open('/tmp/left-behind', 'w').write('secret')
+    open('/output/left-behind', 'w').write('secret')
+    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], start_new_session=True)
+    return [seen, files, len(processes), sorted(os.listdir('/output'))]
+"""
+    results = [executor.execute(value, threading.Event()) for value in same_job(code, [1], [2], [3])]
+    assert [r['warm'] for r in results] == [False, True, True], results
+    for index, value in enumerate(results, 1):
+        assert value['result'][0] == [index]
+        assert value['result'][1] == []
+        assert value['result'][2] == results[0]['result'][2]
+        assert 'left-behind' not in value['result'][3]
+
+
+def test_process_that_exits_early_is_a_script_error(executor):
+    result = executor.execute(task('def task(data):\n    import os\n    os._exit(7)'), threading.Event())
+    assert result['status'] == 'script_error' and result['exit_code'] == 7, result
+
+
+def test_huge_output_is_capped_without_blocking_the_function(executor):
+    logs = []
+    result = executor.execute(task('def task(data):\n    for _ in range(200000): print("x" * 99)\n    return data'),
+        threading.Event(), lambda stream, text: logs.append(text))
+    assert result['status'] == 'succeeded', result
+    assert sum(map(len, logs)) == 256 * 1024
+
+
+def test_unresponsive_reused_container_is_replaced(executor):
+    first, second = same_job('def task(data): return data', [1], [2])
+    executor.execute(first, threading.Event())
+    executor.idle[0].container.pause()
+    result = executor.execute(second, threading.Event())
+    assert result['status'] == 'succeeded' and result['result'] == [2] and not result['warm'], result
+
+
+def test_forged_result_file_is_not_trusted(executor):
+    code = """def task(data):
+    import os
+    open(next('/output/' + n[:-8] + '.tmp' for n in os.listdir('/output') if n.endswith('.started')), 'w').write('{"status": "infrastructure"}')
+    os._exit(0)"""
+    result = executor.execute(task(code), threading.Event())
+    assert result['status'] == 'invalid_result', result
 
 
 def test_standard_library_module_annotations(executor):

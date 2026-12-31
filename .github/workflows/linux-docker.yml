@@ -1,0 +1,36 @@
+name: Linux tests with real containers
+on:
+  push:
+    branches: [main, 'claude/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt pytest httpx
+      - name: Prepare the container runtime
+        run: python -m distributedexec prepare-runtime
+      - name: Container isolation, limits and reuse
+        run: |
+          set -o pipefail
+          python -m pytest -q -s -m docker tests/test_docker.py 2>&1 | tee docker.txt || { grep -E '^E  |^FAILED|TIMING' docker.txt | head -9 | sed 's/^/::error::/'; exit 1; }
+          grep TIMING docker.txt | sed 's/^/::notice title=Container timing::/'
+      - name: Scheduler, failure simulation and whole-system tests
+        run: |
+          set -o pipefail
+          python -m pytest -q --ignore=tests/test_docker.py --ignore=tests/test_browser.py --ignore=tests/test_launcher.py 2>&1 | tee rest.txt || { grep -E '^E  |^FAILED' rest.txt | head -9 | sed 's/^/::error::/'; exit 1; }
+      - name: Kill a worker mid-chunk with real containers
+        run: |
+          set -o pipefail
+          python tools/failure_demo.py --output demo 2>&1 | tee demo.txt || { tail -5 demo.txt | sed 's/^/::error::/'; exit 1; }
+          grep PASS demo.txt | sed 's/^/::notice title=Worker kill::/'

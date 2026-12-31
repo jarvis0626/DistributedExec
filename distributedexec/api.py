@@ -1,28 +1,74 @@
 import asyncio
-import json
+import logging
 import secrets
+import time
+import zlib
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from filelock import FileLock
 from .models import RunRequest, PairRequest, Heartbeat, Completion, LogRequest
 from .paths import assets
-from .store import Store, Conflict, digest, encode, one, rows, run, MAX_UPLOAD
+from .store import Store, Conflict, digest, one, rows, run
+
+LOG = logging.getLogger(__name__)
+MAX_WAIT = 10       # longest a worker's request for work is held open
+DETAIL_ROWS = 500   # chunk and attempt rows sent to the dashboard for one job
+
+
+class WorkSignal:
+    """Wakes every held claim request, from any thread, the moment there is something to claim."""
+    def __init__(self):
+        self.loop = None
+        self.event = None
+
+    def attach(self):
+        self.loop, self.event = asyncio.get_running_loop(), asyncio.Event()
+
+    def pulse(self):
+        # Replacing the event means a waiter that took it before looking for work cannot miss this.
+        previous, self.event = self.event, asyncio.Event()
+        previous.set()
+
+    def notify(self):
+        if self.loop and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.pulse)
+
+
+def inflate(body, limit):
+    """Decompress a request body, stopping at the limit instead of after a decompression bomb."""
+    decoder = zlib.decompressobj(31)
+    value = decoder.decompress(body, limit + 1)
+    if len(value) > limit:
+        raise OverflowError
+    if not decoder.eof:
+        raise zlib.error('Truncated gzip body')
+    return value
 
 
 def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
     store = Store(workspace)
+    signal = WorkSignal()
+    store.on_work = signal.notify
     hosts = {host.strip('[]').lower() for host in (allowed_hosts or ['localhost', '127.0.0.1', '::1'])}
 
     @asynccontextmanager
     async def lifespan(app):
+        signal.attach()
+
         async def reaper():
             while True:
-                await asyncio.to_thread(store.reap)
+                try:
+                    await asyncio.to_thread(store.reap)
+                except Exception:
+                    # A busy database must not end lease recovery for the rest of the process.
+                    LOG.exception('Lease recovery pass failed; retrying')
                 await asyncio.sleep(2)
         task = asyncio.create_task(reaper())
         try:
@@ -74,6 +120,13 @@ def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
                 body.extend(part)
                 if len(body) > store.limits.upload_bytes:
                     return JSONResponse({'detail': 'Request exceeds configured upload limit'}, status_code=413)
+            if request.headers.get('content-encoding', '').lower() == 'gzip':
+                try:
+                    body = await run_in_threadpool(inflate, bytes(body), store.limits.upload_bytes)
+                except OverflowError:
+                    return JSONResponse({'detail': 'Request exceeds configured upload limit'}, status_code=413)
+                except zlib.error:
+                    return JSONResponse({'detail': 'Invalid gzip request body'}, status_code=400)
             request._body = bytes(body)
         response = await next_call(request)
         response.headers['X-Content-Type-Options'] = 'nosniff'
@@ -81,6 +134,9 @@ def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
         response.headers['Cache-Control'] = 'no-store'
         response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; font-src 'self' data:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         return response
+
+    # Datasets and results are repetitive JSON; on Wi-Fi the link, not the CPU, is the bottleneck.
+    app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=1)
 
     def bearer(request):
         auth = request.headers.get('authorization', '')
@@ -166,7 +222,7 @@ def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
         if idempotency_key and len(idempotency_key) > 128:
             raise HTTPException(422, 'Idempotency key exceeds 128 characters')
         job = store.submit(req, idempotency_key)
-        return {'job_id': job, 'num_chunks': store.job(job)['total_chunks']}
+        return {'job_id': job, 'num_chunks': store.job(job, 0)['total_chunks']}
 
     @app.get('/api/status', dependencies=[Depends(admin)])
     def status():
@@ -174,29 +230,30 @@ def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
 
     @app.get('/api/jobs/{job}', dependencies=[Depends(admin)])
     def job_detail(job: str):
-        return store.job(job)
+        return store.job(job, DETAIL_ROWS)
+
+    @app.get('/metrics', dependencies=[Depends(admin)])
+    def metrics():
+        return PlainTextResponse(store.metrics(), media_type='text/plain; version=0.0.4; charset=utf-8')
 
     @app.post('/api/jobs/{job}/cancel', dependencies=[Depends(admin)])
     def cancel(job: str):
         store.cancel(job)
-        return {'status': store.job(job)['status']}
+        return {'status': store.job(job, 0)['status']}
 
     @app.post('/api/jobs/{job}/retry', dependencies=[Depends(admin)])
     def retry(job: str, idempotency_key: str = Header()):
-        with store.read() as conn:
-            old = one(conn, 'SELECT * FROM jobs WHERE id=:j', j=job)
-        if not old:
-            raise KeyError(job)
-        if old['status'] not in ('failed', 'cancelled'):
-            raise Conflict('Only failed or cancelled jobs can be retried')
         if len(idempotency_key) > 128:
             raise HTTPException(422, 'Idempotency key exceeds 128 characters')
-        new = store.submit(RunRequest.model_validate_json(old['payload']), f'retry:{job}:{idempotency_key}', parent=job)
+        status, original = store.request(job)
+        if status not in ('failed', 'cancelled'):
+            raise Conflict('Only failed or cancelled jobs can be retried')
+        new = store.submit(original, f'retry:{job}:{idempotency_key}', parent=job)
         return {'job_id': new}
 
     @app.get('/api/jobs/{job}/result', dependencies=[Depends(admin)])
     def result(job: str):
-        payload = encode(store.result(job))
+        payload = store.result_text(job)
         # IDs are taken from a validated database record, never user filesystem paths.
         root = store.workspace / 'artifacts'
         root.mkdir(exist_ok=True)
@@ -222,12 +279,11 @@ def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
 
     @app.get('/api/jobs/{job}/preview', dependencies=[Depends(admin)])
     def preview(job: str):
-        value = store.result(job)
-        return {'items': value[:10], 'total_items': len(value)}
+        return store.preview(job)
 
     @app.get('/api/jobs/{job}/logs', dependencies=[Depends(admin)])
     def logs(job: str, after: int = 0):
-        store.job(job)
+        store.job(job, 0)
         with store.read() as conn:
             return rows(conn, '''SELECT l.rowid AS cursor,l.attempt_id,l.seq,l.stream,l.text,l.created FROM logs l
                 JOIN attempts a ON a.id=l.attempt_id JOIN chunks c ON c.id=a.chunk_id
@@ -238,7 +294,7 @@ def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
         with store.tx() as conn:
             if not run(conn, 'UPDATE workers SET revoked=1 WHERE id=:id', id=worker_id).rowcount:
                 raise KeyError(worker_id)
-        store.reap()
+        store.reap()  # also wakes other workers to pick up what this one was holding
         return {'revoked': True}
 
     @app.post('/api/worker/heartbeat')
@@ -246,8 +302,21 @@ def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
         return store.heartbeat(credential, req)
 
     @app.post('/api/worker/claim')
-    def claim(credential=Depends(worker)):
-        return store.claim(credential) or {'status': 'no_tasks'}
+    async def claim(credential=Depends(worker), wait: float = 0):
+        # Long poll: hold the request until there is work, so an idle worker starts a new job within
+        # milliseconds without hammering the host. The one-second tick covers work that becomes
+        # available through time alone: retry backoff, slow chunks and quarantine ending.
+        until = time.monotonic() + min(max(wait, 0), MAX_WAIT)
+        while True:
+            pending = signal.event
+            task = await run_in_threadpool(store.claim_wire, credential)
+            remaining = until - time.monotonic()
+            if task or remaining <= 0:
+                return Response(task or '{"status":"no_tasks"}', media_type='application/json')
+            try:
+                await asyncio.wait_for(pending.wait(), min(1, remaining))
+            except TimeoutError:
+                pass
 
     @app.post('/api/worker/attempts/{attempt}/complete')
     def complete(attempt: str, req: Completion, x_attempt_token: str = Header(), credential=Depends(worker)):

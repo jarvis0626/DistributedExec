@@ -1,5 +1,6 @@
-import hashlib
+import codecs
 import json
+import logging
 import os
 import shutil
 import stat
@@ -10,10 +11,13 @@ from pathlib import Path
 import docker
 import requests
 from docker.types import LogConfig
+from pydantic import ValidationError
+from .models import Completion
 from .paths import assets, data_dir, private_file
 from .store import encode, digest, MAX_OUTPUT, MAX_LOG
 
-IMAGE = 'distributedexec-runtime:stdlib-v1'
+LOG = logging.getLogger(__name__)
+IMAGE = 'distributedexec-runtime:stdlib-v2'
 
 
 def remove_attempt(path, root):
@@ -131,14 +135,157 @@ def prepare_runtime(endpoint, progress=lambda _: None, cancel=None):
         client.close()
 
 
+PICKUP_SECONDS = 3   # a reused container that has not seen its next chunk by now is replaced
+IDLE_SECONDS = 15    # an unused container is removed after this long
+
+
+class LogTail:
+    """Follows the capped output files and forwards them in batches instead of line by line."""
+    def __init__(self, box, name, emit):
+        self.sources = {stream: [box.output_dir / f'{name}.{stream}', 0, codecs.getincrementaldecoder('utf-8')('replace')]
+                        for stream in ('stdout', 'stderr')}
+        self.emit = emit
+        self.last = 0
+
+    def poll(self, final=False):
+        if not final and time.monotonic() - self.last < .25:
+            return
+        self.last = time.monotonic()
+        for stream, source in self.sources.items():
+            path, position, decoder = source
+            try:
+                if path.is_symlink():
+                    continue
+                with open(path, 'rb') as f:
+                    f.seek(position)
+                    content = f.read(MAX_LOG - position)
+            except OSError:
+                continue
+            source[1] += len(content)
+            for offset in range(0, len(content), 8000):
+                part = decoder.decode(content[offset:offset + 8000])
+                if part:
+                    self.emit(stream, part)
+
+
+class JobContainer:
+    """One hardened container that runs the chunks of a single job, one after another."""
+    def __init__(self, executor, task):
+        self.key = executor.key(task)
+        self.root = executor.root
+        self.path = self.root / str(uuid.uuid4())
+        self.input_dir, self.output_dir = self.path / 'input', self.path / 'output'
+        self.container = None
+        self.used = 0
+        self.idle_since = time.monotonic()
+        self.client = client_for(executor.endpoint)
+        try:
+            self.image = approved_image(self.client, executor.endpoint)
+            self.input_dir.mkdir(parents=True)
+            self.output_dir.mkdir()
+            os.chmod(self.output_dir, 0o777)
+            os.chmod(self.input_dir, 0o755)
+            self.place('task.py', task['code'])
+        except Exception:
+            self.discard()
+            raise
+
+    def place(self, name, content):
+        """Appears in the container complete or not at all, whatever the two sides are doing."""
+        staging = self.input_dir / (name + '.part')
+        staging.write_text(content, encoding='utf-8', newline='')
+        os.chmod(staging, 0o444)
+        staging.replace(self.input_dir / name)
+
+    def start(self, executor, task):
+        self.container = self.client.containers.create(self.image, detach=True, network_mode='none', user='65532:65532',
+            read_only=True, cap_drop=['ALL'], security_opt=['no-new-privileges:true'], pids_limit=64,
+            nano_cpus=int(task['cpu'] * 1e9), mem_limit=task['memory_mb'] * 1048576,
+            memswap_limit=task['memory_mb'] * 1048576, init=True,
+            tmpfs={'/tmp': 'rw,noexec,nosuid,size=16777216,mode=1777'}, shm_size=1048576,
+            volumes={str(self.input_dir): {'bind': '/input', 'mode': 'ro'}, str(self.output_dir): {'bind': '/output', 'mode': 'rw'}},
+            log_config=LogConfig(type='json-file', config={'max-size': '1m', 'max-file': '1'}),
+            labels={'org.distributedexec.app': 'DistributedExec', 'org.distributedexec.worker': executor.worker_id,
+                    'org.distributedexec.workspace': task['workspace_id'], 'org.distributedexec.job': task.get('job_id', ''),
+                    'org.distributedexec.attempt': task['attempt_id']})
+        self.container.start()
+
+    def oversized(self):
+        size, entries = 0, 0
+        for base, directories, files in os.walk(self.output_dir, followlinks=False):
+            entries += len(files) + len(directories)
+            for filename in files:
+                try:
+                    size += (Path(base) / filename).lstat().st_size
+                except OSError:
+                    pass  # removed between listing and measuring
+            if size > 8 * 1024 * 1024 or entries > 256:
+                return True
+        return False
+
+    def clear(self, name):
+        request = self.input_dir / (name + '.json')
+        os.chmod(request, stat.S_IWRITE | stat.S_IREAD)  # Windows refuses to delete read-only files
+        for path in [request, *self.output_dir.glob(name + '.*')]:
+            path.unlink(missing_ok=True)
+
+    def discard(self):
+        try:
+            if self.container:
+                self.container.remove(force=True)
+        except docker.errors.NotFound:
+            pass
+        except Exception:
+            LOG.exception('Container removal failed; the next reconciliation retries it')
+        finally:
+            self.client.close()
+            if self.path.exists():
+                try:
+                    remove_attempt(self.path, self.root)
+                except OSError:
+                    LOG.exception('Attempt directory cleanup failed; the next reconciliation retries it')
+
+
 class DockerExecutor:
     def __init__(self, endpoint, worker_id, root=None):
         self.endpoint = endpoint
         self.worker_id = worker_id
         self.root = Path(root or data_dir() / 'attempts' / worker_id).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        self.idle = []
+        self.lock = threading.Lock()
+
+    # --- Container reuse ------------------------------------------------------------------------
+
+    @staticmethod
+    def key(task):
+        """Containers are only ever shared by chunks of the same job, never across jobs."""
+        return (task.get('job_id'), task['code_hash'], task['cpu'], task['memory_mb'])
+
+    def take(self, task):
+        """A matching idle container, or None. Idle containers of other jobs make room first."""
+        with self.lock:
+            match = next((box for box in self.idle if task.get('job_id') and box.key == self.key(task)), None)
+            others = [box for box in self.idle if box is not match and box.key != self.key(task)]
+            self.idle = [box for box in self.idle if box is not match and box not in others]
+        for box in others:
+            box.discard()
+        return match
+
+    def sweep(self, older_than=IDLE_SECONDS):
+        with self.lock:
+            stale = [box for box in self.idle if time.monotonic() - box.idle_since >= older_than]
+            self.idle = [box for box in self.idle if box not in stale]
+        for box in stale:
+            box.discard()
+
+    def close(self):
+        self.sweep(older_than=0)
+
+    # --------------------------------------------------------------------------------------------
 
     def reconcile(self):
+        self.close()
         # Docker Desktop can briefly stall even after its readiness probe. Owned
         # cleanup is idempotent, but must finish before the worker accepts work.
         for attempt in range(3):
@@ -162,118 +309,112 @@ class DockerExecutor:
             time.sleep(.2 * (attempt + 1))
 
     def execute(self, task, stop, log=lambda *_: None, persist=lambda _: None):
-        start = time.monotonic()
-        client = client_for(self.endpoint)
-        container = None
-        path = self.root / str(uuid.UUID(task['attempt_id']))
-        path.mkdir()
-        input_dir, output_dir = path / 'input', path / 'output'
-        input_dir.mkdir()
-        output_dir.mkdir()
-        os.chmod(output_dir, 0o777)
-        request = encode({'function_name': task['function_name'], 'data': task['data']})
+        started = time.monotonic()
         if digest(task['code']) != task['code_hash'] or digest(encode(task['data'])) != task['input_hash']:
-            client.close()
-            remove_attempt(path, self.root)
             raise RuntimeError('Input or code hash mismatch')
-        (input_dir / 'task.py').write_text(task['code'], encoding='utf-8')
-        (input_dir / 'request.json').write_text(request, encoding='utf-8')
-        for file in input_dir.iterdir():
-            os.chmod(file, 0o444)
-        os.chmod(input_dir, 0o755)
+        name = str(uuid.UUID(task['attempt_id']))
+        box = self.take(task)
+        warm = box is not None
+        response = {}
+        reusable = False
         try:
-            image = approved_image(client, self.endpoint)
-        except Exception:
-            client.close()
-            remove_attempt(path, self.root)
-            raise
-        response = {'status': 'infrastructure', 'error': 'Container failed to produce output'}
-        pump = None
-        try:
-            if stop.is_set():
-                response = {'status': 'interrupted', 'error': 'Stopped before container start', 'runtime_id': image, 'duration': 0}
-                persist(response)
-                return response
-            container = client.containers.create(image, detach=True, network_mode='none', user='65532:65532',
-                read_only=True, cap_drop=['ALL'], security_opt=['no-new-privileges:true'], pids_limit=64,
-                nano_cpus=int(task['cpu'] * 1e9), mem_limit=task['memory_mb'] * 1048576,
-                memswap_limit=task['memory_mb'] * 1048576, init=True,
-                tmpfs={'/tmp': 'rw,noexec,nosuid,size=16777216,mode=1777'}, shm_size=1048576,
-                volumes={str(input_dir): {'bind': '/input', 'mode': 'ro'}, str(output_dir): {'bind': '/output', 'mode': 'rw'}},
-                log_config=LogConfig(type='json-file', config={'max-size': '1m', 'max-file': '1'}),
-                labels={'org.distributedexec.app': 'DistributedExec', 'org.distributedexec.worker': self.worker_id,
-                        'org.distributedexec.workspace': task['workspace_id'], 'org.distributedexec.attempt': task['attempt_id']})
-            stream = container.attach(stream=True, stdout=True, stderr=True, demux=True, logs=True)
-
-            def pump_logs():
-                count = 0
-                try:
-                    for stdout, stderr in stream:
-                        for name, content in [('stdout', stdout), ('stderr', stderr)]:
-                            if content and count < MAX_LOG:
-                                content = content[:MAX_LOG - count]
-                                for offset in range(0, len(content), 8000):
-                                    part = content[offset:offset + 8000]
-                                    count += len(part)
-                                    log(name, part.decode('utf-8', errors='replace'))
-                except Exception:
-                    pass
-            pump = threading.Thread(target=pump_logs, daemon=True)
-            pump.start()
-            container.start()
             while True:
-                container.reload()
-                if container.status in ('exited', 'dead'):
+                if box is None:
+                    box = JobContainer(self, task)
+                response = self.run_chunk(box, task, name, stop, log, started, warm)
+                if response is not None:
                     break
-                if stop.is_set():
-                    response = {'status': 'interrupted', 'error': 'Interrupted: cancellation, stop or lease safety deadline'}
-                    container.kill()
-                    break
-                if time.monotonic() - start > task['timeout']:
-                    response = {'status': 'timeout', 'error': f"Wall-clock timeout ({task['timeout']}s)"}
-                    container.kill()
-                    break
-                size, entries = 0, 0
-                for base, directories, files in os.walk(output_dir, followlinks=False):
-                    entries += len(files) + len(directories)
-                    for filename in files:
-                        file = Path(base) / filename
-                        size += file.lstat().st_size
-                    if size > 8 * 1024 * 1024 or entries > 256:
-                        break
-                if size > 8 * 1024 * 1024 or entries > 256:
-                    response = {'status': 'invalid_result', 'error': 'Output directory watchdog limit exceeded'}
-                    container.kill()
-                    break
-                time.sleep(0.15)
-            container.wait(timeout=8)
-            if pump:
-                pump.join(timeout=2)
-            container.reload()
-            state = container.attrs['State']
-            if state.get('OOMKilled'):
-                response = {'status': 'oom', 'error': 'Container exceeded memory budget'}
-            elif response['status'] == 'infrastructure':
-                result = output_dir / 'result.json'
-                if result.is_symlink() or not result.is_file() or result.stat().st_size > MAX_OUTPUT:
-                    response = {'status': 'invalid_result', 'error': 'Missing, symlinked or oversized structured result'}
-                else:
-                    with open(result, encoding='utf-8') as f:
-                        response = json.load(f)
-            response.update(runtime_id=image, exit_code=state['ExitCode'], duration=time.monotonic() - start)
-            persist(response)
-            return response
+                # The kept container did not react: use a fresh one, within the same attempt.
+                LOG.warning('Reused container did not pick up attempt %s; starting a new one', name)
+                box.discard()
+                box, warm = None, False
+            reusable = response['status'] == 'succeeded' and not stop.is_set()
         except Exception as exc:
-            response = {'status': 'infrastructure', 'error': str(exc)[:32768], 'runtime_id': image, 'duration': time.monotonic() - start}
+            response = {'status': 'infrastructure', 'error': str(exc)[:32768]}
+        response.update(runtime_id=box.image if box and hasattr(box, 'image') else 'unavailable',
+            duration=time.monotonic() - started, warm=warm)
+        try:
             persist(response)
             return response
         finally:
-            if container:
-                container.remove(force=True)
-            if pump:
-                pump.join(timeout=1)
-            client.close()
-            # Input files were deliberately read-only; make them removable on Windows.
-            for file in input_dir.iterdir():
-                os.chmod(file, stat.S_IWRITE | stat.S_IREAD)
-            remove_attempt(path, self.root)
+            if box:
+                if reusable:
+                    try:
+                        box.clear(name)
+                        box.used += 1
+                        box.idle_since = time.monotonic()
+                        with self.lock:
+                            self.idle.append(box)
+                    except OSError:
+                        box.discard()
+                else:
+                    box.discard()
+
+    def run_chunk(self, box, task, name, stop, log, started, warm):
+        """Run one chunk in this container. None means a reused container never picked it up."""
+        if stop.is_set():
+            return {'status': 'interrupted', 'error': 'Stopped before container start'}
+        box.place(name + '.json', encode({'function_name': task['function_name'], 'data': task['data']}))
+        if not warm:
+            box.start(self, task)
+        result, seen = box.output_dir / (name + '.result.json'), box.output_dir / (name + '.started')
+        placed = checked = time.monotonic()
+        tail = LogTail(box, name, log)
+        verdict = None
+        while not result.exists():
+            now = time.monotonic()
+            if stop.is_set():
+                verdict = {'status': 'interrupted', 'error': 'Interrupted: cancellation, stop or lease safety deadline'}
+            elif now - started > task['timeout']:
+                verdict = {'status': 'timeout', 'error': f"Wall-clock timeout ({task['timeout']}s)"}
+            elif warm and now - placed > PICKUP_SECONDS and not seen.exists():
+                return None
+            elif now - checked > .5:
+                checked = now
+                if box.oversized():
+                    verdict = {'status': 'invalid_result', 'error': 'Output directory watchdog limit exceeded'}
+                else:
+                    box.container.reload()
+                    if box.container.status in ('exited', 'dead') and not result.exists():
+                        if warm and not seen.exists():
+                            return None
+                        break
+            if verdict:
+                try:
+                    box.container.kill()
+                except docker.errors.APIError:
+                    pass  # it ended by itself in the meantime
+                box.container.wait(timeout=8)
+                break
+            tail.poll()
+            time.sleep(.01)
+        tail.poll(final=True)
+        if result.exists() and not verdict:
+            return self.read_result(result, box.output_dir / (name + '.exit'))
+        box.container.reload()
+        state = box.container.attrs['State']
+        if state.get('OOMKilled') and (not verdict or verdict['status'] not in ('interrupted', 'timeout')):
+            verdict = {'status': 'oom', 'error': 'Container exceeded memory budget'}
+        verdict = verdict or {'status': 'infrastructure', 'error': f"Container ended unexpectedly (exit code {state['ExitCode']})"}
+        return verdict | {'exit_code': state['ExitCode']}
+
+    @staticmethod
+    def read_result(path, exit_path):
+        """Everything in this file was written by submitted code's process, so nothing in it is trusted."""
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_OUTPUT:
+            return {'status': 'invalid_result', 'error': 'Missing, symlinked or oversized structured result', 'exit_code': 0}
+        try:
+            value = json.loads(path.read_text(encoding='utf-8'))
+            response = {key: value[key] for key in ('status', 'result', 'error', 'run_seconds') if key in value}
+            Completion.model_validate(response | {'runtime_id': 'check'})
+            if response['status'] not in ('succeeded', 'script_error', 'invalid_result', 'oom'):
+                raise ValueError('Unexpected status')
+            if response['status'] == 'succeeded' and not isinstance(response.get('result'), list):
+                raise ValueError('Result is not a list')
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError, ValidationError):
+            return {'status': 'invalid_result', 'error': 'Malformed structured result', 'exit_code': 0}
+        try:
+            code = 0 if exit_path.is_symlink() or exit_path.stat().st_size > 16 else int(exit_path.read_text())
+        except (OSError, ValueError):
+            code = 0
+        return response | {'exit_code': code}
