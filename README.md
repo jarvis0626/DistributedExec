@@ -95,6 +95,16 @@ Select a job to see **How this job ran**: a timeline of every computer, the spee
 
 *Three test workers on one PC. "Old PC" was cut off on purpose, so "Laptop" ran a backup copy of its chunk and finished the job.*
 
+### Watch it happen
+
+Choose **Live view** in the dashboard, then **Start demo job**. Every chunk is a tile that moves from the waiting row to a computer, and from there to the results. Unplug a computer while it is working: after about 10 seconds of silence, the others take over its chunks. The result is still complete and in order.
+
+![Live view of three workers: Laptop is silent, Study PC runs backup copies of its two chunks, and 20 of 24 results are in](docs/screenshots/live-view.png)
+
+*Three test workers on one PC. "Laptop" was stopped on purpose while it held chunks 1 and 3.*
+
+To practise on one computer without Docker, [run from source](#run-from-source) and start `python tools/live_demo.py`. Type a number to unplug or reconnect a pretend PC. It runs chunks in plain processes with no isolation, so use it only for this demo.
+
 For monitoring tools, `GET /metrics` serves Prometheus metrics with the owner's bearer secret.
 
 ## Everyday controls

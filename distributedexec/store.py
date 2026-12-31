@@ -633,6 +633,32 @@ class Store:
             active_jobs = one(conn, "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')")['n']
             return {'jobs': jobs, 'workers': workers, 'active_jobs': active_jobs, 'server_time': now}
 
+    def live(self, tiles=120, attempts=400):
+        """The newest active job, or else the newest one, for a page that asks several times a second."""
+        with self.read() as conn:
+            now = self.clock()
+            job = one(conn, '''SELECT id,status,created,finished,total_chunks,done_chunks FROM jobs
+                ORDER BY status IN ('queued','running') DESC, created DESC LIMIT 1''')
+            shown, history, accepted = None, [], {}
+            if job:
+                job['running_chunks'] = one(conn, "SELECT COUNT(*) AS n FROM chunks WHERE job_id=:j AND state='running'", j=job['id'])['n']
+                if job['total_chunks'] <= tiles:
+                    shown = rows(conn, 'SELECT ordinal,state FROM chunks WHERE job_id=:j ORDER BY ordinal', j=job['id'])
+                history = rows(conn, '''SELECT * FROM (SELECT a.id,c.ordinal,a.worker_id,w.name AS worker_name,a.state,a.started,a.finished,a.speculative
+                    FROM attempts a JOIN chunks c ON c.id=a.chunk_id JOIN workers w ON w.id=a.worker_id
+                    WHERE c.job_id=:j ORDER BY a.started DESC LIMIT :n) ORDER BY started''', j=job['id'], n=attempts)
+                accepted = {x['k']: x['n'] for x in rows(conn, '''SELECT a.worker_id AS k,COUNT(*) AS n FROM attempts a JOIN chunks c ON c.id=a.chunk_id
+                    WHERE c.job_id=:j AND a.state='succeeded' GROUP BY a.worker_id''', j=job['id'])}
+            workers = rows(conn, 'SELECT id,name,heartbeat,mode,cooldown_until FROM workers WHERE revoked=0 AND expires>:t ORDER BY created', t=now)
+            involved = {a['worker_id'] for a in history}
+            for worker in workers:
+                worker['heartbeat_age'] = max(0, now - worker['heartbeat'])
+                worker['online'] = worker['heartbeat_age'] < LEASE_SECONDS
+                worker['resting_seconds'] = max(0, worker.pop('cooldown_until') - now)
+                worker['accepted'] = accepted.get(worker['id'], 0)
+            return {'job': job, 'chunks': shown, 'attempts': history, 'server_time': now,
+                'workers': [w for w in workers if w['online'] or w['id'] in involved]}
+
     def metrics(self):
         """Prometheus text format, computed from durable state so a coordinator restart loses nothing."""
         with self.read() as conn:

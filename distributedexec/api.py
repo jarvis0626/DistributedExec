@@ -177,6 +177,10 @@ def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
         # Preserve the user's existing explicit UTF-8 decoding fix.
         return HTMLResponse((assets() / 'static' / 'index.html').read_text(encoding='utf-8'))
 
+    @app.get('/live')
+    def live_page():
+        return HTMLResponse((assets() / 'static' / 'live.html').read_text(encoding='utf-8'))
+
     @app.post('/api/desktop/ticket', dependencies=[Depends(local_admin)])
     def ticket():
         value = secrets.token_urlsafe(32)
@@ -227,6 +231,10 @@ def create_app(workspace, admin_token, allowed_hosts=None, shutdown=None):
     @app.get('/api/status', dependencies=[Depends(admin)])
     def status():
         return store.status()
+
+    @app.get('/api/live', dependencies=[Depends(admin)])
+    def live():
+        return store.live()
 
     @app.get('/api/jobs/{job}', dependencies=[Depends(admin)])
     def job_detail(job: str):

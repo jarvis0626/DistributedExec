@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live view - DistributedExec</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/live.css">
+  <script defer src="/static/live.js"></script>
+</head>
+<body class="live">
+<header>
+  <div><h1>Live view</h1><p id="summary" class="muted" role="status">Connecting...</p></div>
+  <div class="actions"><button type="button" id="demo" class="btn" disabled>Start demo job</button><a class="btn secondary" href="/">Dashboard</a></div>
+</header>
+<p id="notice" class="notice warning" role="status" hidden></p>
+<main id="board" hidden>
+  <section class="panel" aria-labelledby="waitingTitle"><h2 id="waitingTitle">Waiting <span id="waitingCount" class="count"></span></h2><div id="waiting" class="tiles"></div></section>
+  <section aria-label="Computers"><div id="computers"></div><p id="noComputers" class="panel muted" hidden>No computers are connected. Join one from the desktop launcher.</p></section>
+  <div class="columns">
+    <section class="panel" aria-labelledby="doneTitle"><h2 id="doneTitle">Results, in input order <span id="doneCount" class="count"></span></h2>
+      <progress id="progress" max="1" value="0" aria-label="Finished chunks"></progress><div id="done" class="tiles"></div>
+      <p class="muted">Each tile is one chunk. Its color and letter show the computer whose result was accepted.</p></section>
+    <section class="panel" aria-labelledby="storyTitle"><h2 id="storyTitle">What happened</h2><ol id="story" aria-live="polite"></ol></section>
+  </div>
+</main>
+</body>
+</html>

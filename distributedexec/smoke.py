@@ -17,7 +17,7 @@ from .network import encode_invitation, decode_invitation
 def smoke():
     from .launcher import command
     report = {'application': 'DistributedExec', 'assets': [], 'checks': [], 'docker': 'not tested'}
-    for name in ['static/index.html', 'static/app.js', 'static/vendor/monaco/vs/loader.js',
+    for name in ['static/index.html', 'static/app.js', 'static/live.html', 'static/live.js', 'static/vendor/monaco/vs/loader.js',
                  'runtime/Dockerfile', 'runtime/runner.py', 'migrations/001_initial.sql', 'licenses/Monaco-LICENSE',
                  'docs/REMOTE_CONNECTIVITY.md']:
         assert (assets() / name).is_file(), name

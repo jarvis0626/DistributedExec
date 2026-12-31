@@ -1,5 +1,16 @@
 # Verification evidence
 
+## Live view (2026-12-31)
+
+On the same Windows 11 PC, without Docker:
+
+- **296 passed**, 18 container tests not run here. One more launcher test needs Docker and fails without it.
+- `tests/test_live.py` opens the page in Edge with a real host and three real workers. It starts the demo
+  job, kills one worker while it holds two chunks, and waits for the backup copies. All 24 chunks
+  finished, the result was in input order, and the page fits a 390-pixel phone screen.
+
+Not tested: unplugging one of several physical computers.
+
 ## Version 2.0.0 scheduler and worker rebuild (2026-12-31)
 
 On a Windows 11 PC, where Docker could not start, so workers ran chunks in plain processes:
