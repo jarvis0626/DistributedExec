@@ -1,7 +1,7 @@
 name: Windows build and acceptance
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
   pull_request:
   workflow_dispatch:
 permissions:
