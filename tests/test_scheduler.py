@@ -288,3 +288,12 @@ def test_newer_workspace_is_refused(store):
         conn.exec_driver_sql('INSERT INTO schema_version VALUES (99)')
     with pytest.raises(RuntimeError, match='Unsupported'):
         Store(store.workspace)
+
+
+def test_result_after_the_lease_ended_is_refused_even_before_cleanup_runs(store):
+    worker = register(store)
+    submit(store, [1])
+    task = store.claim(worker)
+    store.time[0] += LEASE_SECONDS + 1
+    with pytest.raises(Conflict):
+        complete(store, worker, task)

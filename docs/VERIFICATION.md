@@ -1,4 +1,43 @@
-# Verification evidence (2026-10-05)
+# Verification evidence
+
+## Version 2.0.0 scheduler and worker rebuild (2026-12-31)
+
+On a Windows 11 PC, where Docker could not start, so workers ran chunks in plain processes:
+
+- **287 passed**, 19 container tests not run here. This covers scheduling, storage, API, worker,
+  launcher and Edge browser tests, plus 60 random failure schedules on a simulated clock. A further
+  360 schedules passed in a longer run.
+- `tests/test_system.py` starts a real host and real workers over HTTP and kills, cuts off, slows
+  down and restarts them.
+- Four bugs were planted in the scheduler to check the tests. Two were caught straight away. One
+  showed a mistake in the simulation and one showed a missing test; both are fixed and all four are
+  now caught.
+- A version 1 worker completed a job on a version 2 host, and a version 2 worker on a version 1 host.
+- PyInstaller built the 2.0.0 application. Its self-check exited 0 for the launcher, host service,
+  sign-in, invitation and an empty job. It skipped the compute part because Docker was stopped.
+
+On a GitHub Linux machine with real Docker ([run](https://github.com/jarvis0626/DistributedExec/actions/runs/52910409426)):
+
+- Container isolation, limits, reuse and cleanup passed, as did the scheduler, simulation and system
+  tests, and the browser and launcher tests that drive a real worker.
+- A worker was killed in the middle of a chunk; the job still returned `[2, 4, 6, 8]`.
+- In an [earlier run](https://github.com/jarvis0626/DistributedExec/actions/runs/52910053212) the first chunk of a job took 0.233 s and the next one, in the
+  reused container, 0.021 s.
+
+Old and new compared on the same PC with `tools/compare_versions.py`. These are single runs with plain
+processes in place of containers, so read them as rough sizes:
+
+| Measurement | 1.2.0 | 2.0.0 |
+| --- | --- | --- |
+| 40 tiny chunks on 2 workers | 10.8 s | 3.4 s |
+| Job finishes after a worker is killed, with another idle | 36.4 s | 12.5 s |
+| 5 MB in 100 chunks | 65 chunks done after 40 s | finished in 7.6 s |
+| Handing out one chunk of a 10 MB, 1,000-chunk job | 10.06 s | 0.011 s |
+
+Not tested for 2.0.0: Docker Desktop on Windows, two physical computers, Tailscale, and building or
+installing the 2.0.0 installer. See [ACCEPTANCE.md](ACCEPTANCE.md) for the manual checks.
+
+# Earlier versions (2026-10-05)
 
 ## Version 1.2.0 cross-network connections
 

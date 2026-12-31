@@ -1,5 +1,7 @@
 # Windows installer
 
+The latest released installer is version 1.2.0. Version 2.0.0 has no released installer yet; build it as described below.
+
 Version 1.2.0 ships as `DistributedExec-1.2.0-windows-x64-setup.exe`, a single compressed Inno Setup installer around the bundled PyInstaller application. Users need no Python, pip, source checkout or ZIP extraction. The installer installs into `%LOCALAPPDATA%\Programs\DistributedExec`, creates a Start menu shortcut, optionally adds a desktop shortcut and registers an uninstaller. Windows x64 build 19045 or later is required for the app; Docker's own supported Windows/WSL requirements also apply for compute. ARM-native Docker setup is not supported by this x64 installer.
 
 The optional compute task launches `DistributedExec.exe gui --setup-compute`. It is off by default, and the same action is available from the launcher at any time. A ready local Docker runtime returns immediately. Existing Docker Desktop is started and reused. If missing, the app streams the official Docker Desktop amd64 installer over HTTPS to a per-user cache, enforces a 1 GiB ceiling, validates download length and verifies Windows Authenticode status `Valid` with the `Docker Inc` organization before running it. A cached download is reverified. Incomplete, cancelled or invalid downloads are removed. Concurrent downloads are locked.

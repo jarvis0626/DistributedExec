@@ -89,7 +89,13 @@ A **chunk** is one piece of the input list. The app sizes chunks from your data 
 | A computer keeps failing | Its chunks go to other computers, and it rests for 30 seconds to 5 minutes before getting more. |
 | A huge job is running | Jobs of equal priority share the computers, so small jobs still get through. |
 
-Select a job to see **How this job ran**: a timeline of every computer, the speedup, and any backup copies. For monitoring tools, `GET /metrics` serves Prometheus metrics with the owner's bearer secret.
+Select a job to see **How this job ran**: a timeline of every computer, the speedup, and any backup copies.
+
+![Timeline of a nine-chunk job on three workers: one worker went silent, and a backup copy on another finished its chunk](docs/screenshots/job-timeline.png)
+
+*Three test workers on one PC. "Old PC" was cut off on purpose, so "Laptop" ran a backup copy of its chunk and finished the job.*
+
+For monitoring tools, `GET /metrics` serves Prometheus metrics with the owner's bearer secret.
 
 ## Everyday controls
 
