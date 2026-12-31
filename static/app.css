@@ -80,5 +80,25 @@ td, th { text-align: left; padding: .5rem; border-bottom: 1px solid #475569; min
 .steps li { margin-bottom: .55rem; }
 .skip-link { position: absolute; top: -100px; background: #2563eb; color: white; padding: .5rem; z-index: 10; }
 .skip-link:focus { top: .5rem; }
+h3 { font-size: 1rem; margin: 1rem 0 .6rem; }
+.check { display: flex; align-items: center; gap: .6rem; }
+.check input { width: auto; margin: 0; }
+#performance { margin-top: 1rem; border-top: 1px solid #475569; padding-top: .3rem; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: .8rem; margin: 0 0 1rem; }
+.stats dt { color: var(--muted); font-size: .8rem; }
+.stats dd { margin: 0; font-size: 1.25rem; font-weight: 600; }
+.legend { display: flex; flex-wrap: wrap; gap: .4rem 1rem; color: var(--muted); font-size: .8rem; margin-bottom: .6rem; }
+.legend .bar { display: inline-block; position: static; width: 14px; margin-right: .35rem; vertical-align: -1px; }
+.lane { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: .6rem; padding: .35rem 0; align-items: center; }
+.lane-name { font-size: .8rem; overflow-wrap: anywhere; }
+.track { position: relative; height: 16px; }
+.bar { position: absolute; top: 2px; height: 12px; min-width: 3px; border-radius: 3px; box-shadow: inset -2px 0 var(--panel); }
+.legend .bar { box-shadow: none; }
+.bar.done { background-color: #338ced; }
+.bar.backup { background-color: #e76624; }
+.bar.lost { background: repeating-linear-gradient(135deg, #8a9ab0 0 2px, transparent 2px 5px); outline: 1px solid #8a9ab0; outline-offset: -1px; }
+.bar.live { background: transparent; border: 2px solid #338ced; }
+.tracks .bar:hover { filter: brightness(1.25); }
+.time-axis { display: flex; justify-content: space-between; margin-left: calc(110px + .6rem); border-top: 1px solid var(--border); color: var(--muted); font-size: .75rem; }
 @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } body { padding: 1rem; } }
 @media (max-width: 480px) { body { padding: .65rem; } .panel { padding: 1rem; } .fields label { min-width: 100%; } .actions .btn { flex: 1; } h1 { font-size: 1.55rem; } }

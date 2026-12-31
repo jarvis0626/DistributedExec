@@ -152,12 +152,13 @@ import os, subprocess, sys
 seen = []
 def task(data):
     seen.append(data[0])
+    outputs = sorted(os.listdir('/output'))
     files = os.listdir('/tmp')
     processes = [p for p in os.listdir('/proc') if p.isdigit()]
     open('/tmp/left-behind', 'w').write('secret')
     open('/output/left-behind', 'w').write('secret')
     subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], start_new_session=True)
-    return [seen, files, len(processes), sorted(os.listdir('/output'))]
+    return [seen, files, len(processes), outputs]
 """
     results = [executor.execute(value, threading.Event()) for value in same_job(code, [1], [2], [3])]
     assert [r['warm'] for r in results] == [False, True, True], results

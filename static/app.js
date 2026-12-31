@@ -11,7 +11,7 @@ const examples = {
 };
 const fieldLabels = {
   code: 'Code', dataset: 'Dataset', function_name: 'Function name', chunk_size: 'Items per chunk',
-  cpu: 'CPU reservation', memory_mb: 'RAM', timeout: 'Timeout', priority: 'Priority'
+  speculative: 'Backup copies', cpu: 'CPU reservation', memory_mb: 'RAM', timeout: 'Timeout', priority: 'Priority'
 };
 const pythonKeywords = new Set('False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield'.split(' '));
 function csrf() {
@@ -79,11 +79,11 @@ function parseDataset(text) {
 }
 function updateDatasetSummary() {
   try {
-    const dataset = upload ?? parseDataset($('dataset').value), size = Number($('chunkSize').value);
+    const dataset = upload ?? parseDataset($('dataset').value), automatic = $('chunkSize').value === '' && !$('chunkSize').validity.badInput, size = Number($('chunkSize').value);
     const chunks = size >= 1 && Number.isInteger(size) ? Math.ceil(dataset.length / size) : null;
     $('datasetSummary').textContent = dataset.length === 0 ?
       'Empty array: completes immediately with an empty result. Your function will not run.' :
-      dataset.length.toLocaleString() + ' items' + (chunks === null ? '' : ' in ' + chunks.toLocaleString() + ' chunk' + (chunks === 1 ? '' : 's')) + '. Results keep the original chunk order.';
+      dataset.length.toLocaleString() + ' items' + (automatic ? ', split automatically across the computers online' : chunks === null ? '' : ' in ' + chunks.toLocaleString() + ' chunk' + (chunks === 1 ? '' : 's')) + '. Results keep the original chunk order.';
   } catch { $('datasetSummary').textContent = 'Enter a JSON array, for example [1, 2, 3], or choose a file.'; }
 }
 function validatePayload() {
@@ -101,11 +101,12 @@ function validatePayload() {
   const numericFields = { chunkSize: 'Items per chunk', cpu: 'CPU reservation', memory: 'RAM', timeout: 'Timeout', priority: 'Priority' };
   for (const [id, label] of Object.entries(numericFields)) {
     const field = $(id), value = Number(field.value);
+    if (id === 'chunkSize' && field.value === '' && !field.validity.badInput) continue;
     if (field.value === '' || !Number.isFinite(value) || value < Number(field.min) || value > Number(field.max) || (id !== 'cpu' && !Number.isInteger(value))) {
       return invalid(id, label + ' must be ' + (id === 'cpu' ? 'a number' : 'a whole number') + ' between ' + field.min + ' and ' + field.max + '.');
     }
   }
-  return { code: source, dataset, function_name: functionName, chunk_size: Number($('chunkSize').value),
+  return { code: source, dataset, function_name: functionName, chunk_size: $('chunkSize').value === '' ? null : Number($('chunkSize').value), speculative: $('speculative').checked,
     cpu: Number($('cpu').value), memory_mb: Number($('memory').value), timeout: Number($('timeout').value), priority: Number($('priority').value) };
 }
 code(examples.transform);
@@ -181,7 +182,7 @@ $('jobForm').addEventListener('submit', async event => {
 function selectJob(id) {
   if (selectedJob === id) return;
   selectedJob = id; logCursor = 0; logText = ''; retryKey = crypto.randomUUID(); previewJob = null; jobStatus = null;
-  $('preview').textContent = ''; $('logs').textContent = 'Loading logs...'; $('detail').hidden = false;
+  $('preview').textContent = ''; $('performance').hidden = true; $('logs').textContent = 'Loading logs...'; $('detail').hidden = false;
   $('jobTitle').textContent = 'Job ' + id.slice(0, 8) + ' - loading...';
   $('error').hidden = true; $('queuedReason').hidden = true; $('download').hidden = true; $('retryHelp').hidden = true;
   $('progress').value = 0; $('progressText').textContent = 'Loading job details...'; $('attempts').replaceChildren(); syncControls();
@@ -201,7 +202,7 @@ function reconcile(container, items, render) {
   });
 }
 function showStatus(state) {
-  const online = state.workers.filter(worker => worker.online), ready = online.filter(worker => worker.mode === 'accepting' && worker.runtime_id);
+  const online = state.workers.filter(worker => worker.online), ready = online.filter(worker => worker.mode === 'accepting' && worker.runtime_id && !worker.resting_seconds);
   $('workerCount').textContent = ready.length + ' ready / ' + online.length + ' online';
   $('workerBadge').classList.toggle('offline', ready.length === 0); $('workerHint').hidden = ready.length !== 0;
   $('workerHint').textContent = online.length ?
@@ -235,20 +236,57 @@ function showStatus(state) {
         finally { delete revoke.dataset.pending; syncControls(); }
       }); item.append(revoke);
     }
-    item.querySelector('strong').textContent = worker.name + ' - ' + (worker.revoked ? 'revoked' : worker.online ? worker.mode : 'offline');
+    item.querySelector('strong').textContent = worker.name + ' - ' + (worker.revoked ? 'revoked' : !worker.online ? 'offline' : worker.resting_seconds > 0 ? 'resting ' + Math.ceil(worker.resting_seconds) + 's after repeated failures' : worker.mode);
     item.querySelector('p').textContent = 'Last seen ' + worker.heartbeat_age.toFixed(1) + 's ago - ' + worker.active_attempts.length + ' active attempts\nReserved: ' + worker.reserved_cpu + '/' + worker.cpu + ' CPU, ' + worker.reserved_memory_mb + '/' + worker.memory_mb + ' MiB RAM\nRuntime: ' + (worker.runtime_id ? worker.runtime_id.slice(0, 24) : 'not ready - prepare runtime in the launcher');
     item.querySelector('button').hidden = Boolean(worker.revoked); return item;
   });
   if (!state.workers.length) $('workers').replaceChildren(node('p', 'No computers paired yet. Prepare a worker runtime, then choose Join as a worker in its desktop launcher.', 'muted'));
   syncControls();
 }
+const LOST = { superseded: 'other copy finished first', expired: 'computer went silent', interrupted: 'interrupted', infrastructure: 'computer failed', cancelled: 'cancelled' };
+function showPerformance(job) {
+  const stats = job.stats, attempts = job.attempts; $('performance').hidden = !attempts.length;
+  if (!attempts.length) return;
+  const seconds = value => value < 10 ? value.toFixed(2) + 's' : value.toFixed(0) + 's';
+  const tiles = [['Time running', seconds(stats.wall_seconds)], ['Work done', seconds(stats.compute_seconds)],
+    ['Speedup', stats.speedup ? stats.speedup.toFixed(1) + 'x' : '-'], ['Backup copies', stats.backups + (stats.backups ? ' (' + stats.backup_wins + ' won)' : '')], ['Recovered losses', String(stats.lost_attempts)]];
+  $('stats').replaceChildren(...tiles.map(([name, value]) => { const tile = document.createElement('div'); tile.append(node('dt', name), node('dd', value)); return tile; }));
+  $('stats').title = 'Speedup is the time spent inside your function divided by the time the job was running. Finishing sooner than one computer needs a value above 1.';
+  const start = Math.min(...attempts.map(a => a.started)), end = Math.max(start + .1, ...attempts.map(a => a.finished || job.server_time));
+  const lanes = new Map();
+  for (const attempt of attempts) {
+    if (!lanes.has(attempt.worker_id)) lanes.set(attempt.worker_id, { name: attempt.worker_name, rows: [] });
+    const rows = lanes.get(attempt.worker_id).rows;  // chunks that overlap on one computer get a row each
+    let row = rows.find(items => (items.at(-1).finished || Infinity) <= attempt.started);
+    if (!row) rows.push(row = []);
+    row.push(attempt);
+  }
+  $('lanes').setAttribute('aria-label', 'Timeline of ' + attempts.length + ' attempts on ' + lanes.size + ' computers over ' + seconds(end - start));
+  $('lanes').replaceChildren(...[...lanes.values()].map(lane => {
+    const element = node('div', '', 'lane'), track = node('div', '', 'tracks'); element.append(node('span', lane.name, 'lane-name'), track);
+    for (const items of lane.rows) {
+      const row = node('div', '', 'track'); track.append(row);
+      for (const attempt of items) {
+        const good = attempt.state === 'succeeded', live = attempt.state === 'running', finish = attempt.finished || job.server_time;
+        const bar = node('i', '', 'bar ' + (live ? 'live' : !good ? 'lost' : attempt.speculative ? 'backup' : 'done'));
+        bar.style.left = (attempt.started - start) / (end - start) * 100 + '%'; bar.style.width = (finish - attempt.started) / (end - start) * 100 + '%';
+        bar.dataset.detail = 'Chunk ' + (attempt.ordinal + 1) + ' on ' + attempt.worker_name + ': ' + seconds(finish - attempt.started) + ', ' +
+          (good ? attempt.speculative ? 'backup copy finished first' : 'finished' : live ? 'running' : LOST[attempt.state] || attempt.state.replace('_', ' ')) + (attempt.warm ? ', reused container' : '');
+        row.append(bar);
+      }
+    }
+    return element;
+  }));
+  $('timeEnd').textContent = seconds(end - start);
+}
+$('lanes').addEventListener('pointerover', event => { if (event.target.dataset.detail) $('barDetail').textContent = event.target.dataset.detail; });
 async function showJob() {
   if (!selectedJob) return;
   const id = selectedJob, job = await api('/api/jobs/' + id);
   if (id !== selectedJob) return;
   jobStatus = job.status; $('detail').hidden = false; $('jobTitle').textContent = 'Job ' + job.id.slice(0, 8) + ' - ' + job.status;
   $('progress').max = job.total_chunks || 1; $('progress').value = job.total_chunks ? job.completed_chunks : (job.status === 'succeeded' ? 1 : 0);
-  const running = job.chunks.filter(chunk => chunk.state === 'running').length, queued = job.chunks.filter(chunk => chunk.state === 'queued').length;
+  const running = job.running_chunks, queued = job.queued_chunks;
   $('progressText').textContent = job.total_chunks ?
     job.completed_chunks + '/' + job.total_chunks + ' chunks completed' + (running ? ' - ' + running + ' running' : '') + (queued ? ' - ' + queued + ' queued' : '') :
     'Empty dataset completed without running your function.';
@@ -260,6 +298,7 @@ async function showJob() {
     const preview = await api('/api/jobs/' + id + '/preview'); if (id !== selectedJob) return;
     $('preview').textContent = preview.total_items + ' output items. Preview (first 10):\n' + JSON.stringify(preview.items, null, 2); previewJob = id;
   }
+  showPerformance(job);
   $('attempts').replaceChildren();
   const attemptsByChunk = new Map();
   for (const attempt of job.attempts) {
@@ -270,9 +309,13 @@ async function showJob() {
     const attempts = attemptsByChunk.get(chunk.id) || [];
     for (const attempt of attempts.length ? attempts : [null]) {
       const row = document.createElement('tr');
-      const values = [chunk.ordinal + 1, chunk.state, attempt?.worker_name || 'Unassigned', attempt?.state || 'Queued', attempt?.runtime_id?.slice(0, 16) || '-', attempt?.error || ''];
+      const values = [chunk.ordinal + 1, chunk.state, attempt?.worker_name || 'Unassigned', attempt ? attempt.state + (attempt.speculative ? ' (backup)' : '') : 'Queued', attempt?.runtime_id?.slice(0, 16) || '-', attempt?.error || ''];
       values.forEach(value => row.append(node('td', String(value)))); $('attempts').append(row);
     }
+  }
+  if (job.total_chunks > job.chunks.length) {
+    const cell = node('td', 'Showing the first ' + job.chunks.length + ' of ' + job.total_chunks + ' chunks.'); cell.colSpan = 6;
+    const row = node('tr', ''); row.append(cell); $('attempts').append(row);
   }
   if (!job.chunks.length) {
     const cell = node('td', 'No chunks: this job used an empty dataset.'); cell.colSpan = 6;
