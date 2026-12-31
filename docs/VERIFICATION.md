@@ -24,8 +24,9 @@ On a GitHub Linux machine with real Docker ([run](https://github.com/jarvis0626/
 - In an [earlier run](https://github.com/jarvis0626/DistributedExec/actions/runs/52910053212) the first chunk of a job took 0.233 s and the next one, in the
   reused container, 0.021 s.
 
-Old and new compared on the same PC with `tools/compare_versions.py`. These are single runs with plain
-processes in place of containers, so read them as rough sizes:
+Old and new compared on the same PC. The first three rows use `tools/compare_versions.py`; the last one
+times a single claim directly on the database. These are single runs with plain processes in place of
+containers, so read them as rough sizes:
 
 | Measurement | 1.2.0 | 2.0.0 |
 | --- | --- | --- |
