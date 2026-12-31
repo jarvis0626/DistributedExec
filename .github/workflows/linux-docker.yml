@@ -34,3 +34,12 @@ jobs:
           set -o pipefail
           python tools/failure_demo.py --output demo 2>&1 | tee demo.txt || { tail -5 demo.txt | sed 's/^/::error::/'; exit 1; }
           grep PASS demo.txt | sed 's/^/::notice title=Worker kill::/'
+      - name: Browser and desktop launcher driving a real worker
+        env:
+          DISTRIBUTEDEXEC_BROWSER: /usr/bin/google-chrome
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -o pipefail
+          sudo apt-get install -y -q libegl1 libxkbcommon0 libfontconfig1 libdbus-1-3 >/dev/null
+          pip install -q "$(grep -i '^playwright==' requirements-lock.txt)"
+          python -m pytest -q -m docker tests/test_browser.py tests/test_launcher.py 2>&1 | tee ui.txt || { grep -E '^E  |^FAILED|Error' ui.txt | head -9 | sed 's/^/::error::/'; exit 1; }

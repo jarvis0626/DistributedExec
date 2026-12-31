@@ -44,8 +44,8 @@ Windows; set `DISTRIBUTEDEXEC_BROWSER` for another installed Chromium executable
 the approved image is absent; Qt worker tests are excluded with `-m 'not docker'` for host-only CI.
 
 `python tools/failure_demo.py --output local-data/failure-demo` starts one temporary host and two local
-worker agents, kills worker 1 mid-chunk after a live log, waits for lease expiry, and asserts two accepted
-chunks with ordered `[2,4,6,8]`. It retains an expired attempt and saves report.json. Two local agents
+worker agents, kills worker 1 mid-chunk after a live log, waits for worker 2 to cover it, and asserts two accepted
+chunks with ordered `[2,4,6,8]`. It retains the lost attempt and saves report.json. Two local agents
 demonstrate scheduling/recovery, not extra physical computing capacity. The demo cleans its labelled
 containers in its finalizer, including the killed agent's orphan.
 

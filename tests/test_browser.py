@@ -79,7 +79,7 @@ def test_offline_editor_upload_clear_and_empty_download(browser_host):
         page.locator('#dataset').fill('[]')
         page.locator('#runBtn').click()
         page.wait_for_selector('#download', state='visible')
-        assert '0 output items' in page.locator('#preview').inner_text()
+        page.wait_for_function("document.getElementById('preview').textContent.includes('0 output items')")
         with page.expect_download() as event:
             page.locator('#download').click()
         download = event.value
@@ -164,7 +164,7 @@ def test_invalid_replacement_upload_returns_to_manual_dataset(browser_host):
         page.locator('#dataset').fill('[]')
         page.locator('#runBtn').click()
         page.wait_for_selector('#download', state='visible')
-        assert '0 output items' in page.locator('#preview').inner_text()
+        page.wait_for_function("document.getElementById('preview').textContent.includes('0 output items')")
     finally:
         context.close()
 

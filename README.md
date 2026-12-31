@@ -2,7 +2,9 @@
 
 Run one Python job across several trusted computers. Give DistributedExec a function and a JSON list; it splits the list into smaller pieces, sends them to connected computers, and combines the results in the original order.
 
-**[Download the Windows installer](https://github.com/jarvis0626/DistributedExec/releases/download/v1.2.0/DistributedExec-1.2.0-windows-x64-setup.exe)** ? [All releases](https://github.com/jarvis0626/DistributedExec/releases) ? [Connection help](docs/REMOTE_CONNECTIVITY.md)
+**[Download the Windows installer (version 1.2.0)](https://github.com/jarvis0626/DistributedExec/releases/download/v1.2.0/DistributedExec-1.2.0-windows-x64-setup.exe)** · [All releases](https://github.com/jarvis0626/DistributedExec/releases) · [Connection help](docs/REMOTE_CONNECTIVITY.md)
+
+This branch is version 2.0.0, which has no released installer yet; [run it from source](#run-from-source) or build the installer.
 
 The installer includes Python and the app's libraries. Install it, open the desktop launcher, and use the browser dashboard to write code, run jobs and download results.
 
@@ -15,7 +17,7 @@ The installer includes Python and the app's libraries. Install it, open the desk
 | Role | What it does | Needs Docker? |
 | --- | --- | --- |
 | **Host** | Starts the workspace, splits jobs, keeps history and collects results. | No |
-| **Worker** | Contributes CPU and memory to run pieces of a job. | Yes ? use **Set up compute** |
+| **Worker** | Contributes CPU and memory to run pieces of a job. | Yes · use **Set up compute** |
 | **Both** | Hosts the workspace and contributes compute on the same computer. | Yes |
 
 One host can use several workers. You can also try everything on one computer by enabling **Also contribute compute while hosting**.
@@ -70,11 +72,24 @@ For input `[2, 3, 4]`, the result is:
 
 Paste your dataset into the dashboard or choose/drop a JSON array file. **Clear file** returns to manual editing. The bundled compute runtime supports the Python standard library.
 
-A **chunk** is one piece of the input list. With eight numbers and **Items per chunk = 2**, the app runs four chunks and joins their outputs in input order, even if they finish in a different order. Set chunk size and resource limits under **Advanced settings**. Each chunk runs separately, so it cannot share memory with another chunk.
+A **chunk** is one piece of the input list. The app sizes chunks from your data and the computers online, runs them side by side, and joins their outputs in input order, even if they finish in a different order. To choose the size yourself, set **Items per chunk** under **Advanced settings**. Each chunk runs in its own process, so it cannot share memory with another chunk.
 
 ![A successful four-chunk job showing a preview of squared results, completed attempts and the JSON download button](docs/screenshots/job-result.png)
 
 *Real output from the eight-number example, run as four chunks on the demo worker. The download contains the full result; the dashboard shows a preview.*
+
+## What happens when something goes wrong
+
+| Problem | What the app does |
+| --- | --- |
+| A computer is much slower than the others | An idle computer runs a backup copy of its chunk. The first result wins. |
+| A computer crashes or loses its connection | After 10 seconds of silence an idle computer covers its chunks. After 30 seconds they return to the queue. |
+| The connection drops briefly | The worker keeps working, stores its result on disk and sends it when the host is back. |
+| The host app crashes | Jobs and results are in its database. Start it again and workers carry on. |
+| A computer keeps failing | Its chunks go to other computers, and it rests for 30 seconds to 5 minutes before getting more. |
+| A huge job is running | Jobs of equal priority share the computers, so small jobs still get through. |
+
+Select a job to see **How this job ran**: a timeline of every computer, the speedup, and any backup copies. For monitoring tools, `GET /metrics` serves Prometheus metrics with the owner's bearer secret.
 
 ## Everyday controls
 
@@ -106,7 +121,7 @@ Use trusted computers and trusted scripts. Plain HTTP on a LAN does not encrypt 
 
 This app distributes independent chunks of a list; it does not automatically parallelize arbitrary Python programs. Startup and transfer overhead can make small jobs slower than running locally. Interrupted chunks may run again, so avoid tasks whose external side effects would be unsafe to repeat. Script errors, timeouts and invalid results fail clearly rather than retrying automatically.
 
-More detail: [security limits](docs/SECURITY.md) ? [architecture](docs/ARCHITECTURE.md) ? [acceptance checklist](docs/ACCEPTANCE.md) ? [verification evidence](docs/VERIFICATION.md).
+More detail: [security limits](docs/SECURITY.md) · [architecture](docs/ARCHITECTURE.md) · [acceptance checklist](docs/ACCEPTANCE.md) · [verification evidence](docs/VERIFICATION.md).
 
 <details>
 <summary><strong>For developers: run from source, build and verify</strong></summary>
@@ -129,7 +144,7 @@ Normal users need only the installer. For Linux workers, install [Docker Engine]
 powershell -ExecutionPolicy Bypass -File tools/build_windows.ps1
 ```
 
-The script installs pinned build dependencies, collects license notices, runs host-only checks, builds/smoke-tests the bundled application, then compiles and checks the per-user installer. Output: `dist/DistributedExec-1.2.0-windows-x64-setup.exe` and its `.sha256` checksum. The intermediate application folder is at `dist/DistributedExec/`.
+The script installs pinned build dependencies, collects license notices, runs host-only checks, builds/smoke-tests the bundled application, then compiles and checks the per-user installer. Output: `dist/DistributedExec-2.0.0-windows-x64-setup.exe` and its `.sha256` checksum. The intermediate application folder is at `dist/DistributedExec/`.
 
 Installer smoke refuses to overwrite an existing registered installation; use a clean build account. The execution-policy override affects only this build process. The app installer is unsigned, so Windows may show a reputation prompt. See [installer design](docs/INSTALLER.md).
 
@@ -147,6 +162,8 @@ The [Windows build workflow](https://github.com/jarvis0626/DistributedExec/actio
 The screenshot tool requires an already prepared Docker runtime and installed Edge (or `DISTRIBUTEDEXEC_BROWSER` pointing to Chromium). It starts an isolated loopback demo, captures the actual UI and a successful computation, hides the pairing code, and shuts down its demo services. It does not install dependencies or sign in to Tailscale.
 
 CLI entry points are available through `host.py`, `worker.py` and `python -m distributedexec`. Hosts on all interfaces must approve advertised LAN addresses with `--address <IP>`. `--workspace` selects a coordinator workspace. Browser mutations require their session CSRF token and Origin; automation uses the owner's locally stored bearer secret.
+
+`tools/compare_versions.py` times identical jobs on two source trees. `DISTRIBUTEDEXEC_SEEDS=2000 pytest tests/test_simulation.py` runs a longer failure simulation.
 
 The benchmark checks equivalent local/distributed result equality and includes queueing, startup, transfer, aggregation and download time. Two local workers demonstrate scheduling, not extra hardware capacity. See the [implementation checklist](IMPLEMENTATION.md) and [third-party notices](licenses/THIRD-PARTY.md).
 

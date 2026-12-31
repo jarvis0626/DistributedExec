@@ -50,7 +50,13 @@ Each chunk runs as UID/GID 65532 with CPU, memory and memory+swap limits, 64 pro
 network disabled, all capabilities dropped, no-new-privileges and Docker's default seccomp. Only dedicated
 input/output attempt paths are mounted. Job containers never receive Docker's socket, coordinator files,
 worker credentials, arbitrary user-selected mounts or privileged access. A 16 MiB tmpfs and 1 MiB shared
-memory bound temporary space. Container logging rotates at 1 MiB; transfer persists at most 256 KiB.
+memory bound temporary space. The runner forwards at most 256 KiB of a chunk's output and discards the rest.
+
+A container is reused only by chunks of the same job. Each chunk still gets a new process that loads the
+module from scratch; when it ends, the runner kills every process it left behind and empties /tmp,
+/dev/shm and /output. Chunks of one job come from one submission, so they are not protected from a chunk
+that deliberately attacks the runner itself. Unused containers are removed after 15 seconds and end by
+themselves after 60 if the worker is gone. Compressed uploads are decompressed only up to the upload limit.
 Structured files use a 4 MiB per-file limit and agent-side output directory watchdog (8 MiB or 256 entries).
 
 The watchdog checks every ~150 ms, so a fast writer can temporarily exceed its content/entry limit. Docker
